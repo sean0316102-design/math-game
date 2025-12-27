@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>手勢數學戰機 - 鼓勵版</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    
+    <style>
+        body { margin: 0; overflow: hidden; background: #000; font-family: 'Arial', sans-serif; }
+        
+        canvas { display: block; position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
+        
+        #cam-container {
+            position: absolute; bottom: 20px; right: 20px;
+            width: 240px; height: 180px;
+            z-index: 10;
+            border: 2px solid #00ccff; border-radius: 10px;
+            background: rgba(0, 20, 40, 0.8);
+            box-shadow: 0 0 15px rgba(0, 204, 255, 0.5);
+            overflow: hidden;
+        }
+
+        #videoElement { 
+            width: 100%; height: 100%; 
+            object-fit: cover; 
+            transform: scaleX(-1); 
+        }
+
+        .cam-label {
+            position: absolute; top: 5px; left: 5px;
+            color: #00ccff; font-size: 12px; font-weight: bold;
+            background: rgba(0, 0, 0, 0.5); padding: 2px 5px;
+        }
+
+        #ui-layer {
+            position: absolute; top: 20px; left: 20px;
+            color: white; z-index: 10; pointer-events: none;
+        }
+        #score { font-size: 24px; color: #00ffcc; font-family: 'Courier New', monospace; }
+        #question { 
+            font-size: 48px; font-weight: bold; color: #ffcc00; 
+            margin-top: 10px; text-shadow: 2px 2px 4px #000;
+        }
+        
+        /* 新增：鼓勵文字特效 */
+        #feedback {
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+            font-size: 80px;
+            font-weight: 900;
+            color: #fff;
+            text-shadow: 0 0 10px #ffcc00, 0 0 20px #ff9900;
+            opacity: 0;
+            transition: opacity 0.5s, transform 0.5s;
+            z-index: 20;
+            pointer-events: none;
+        }
+        .show-feedback {
+            opacity: 1 !important;
+            transform: translate(-50%, -60%) !important; /* 向上浮動效果 */
+        }
+
+        #loading {
+            position: absolute; top: 50%; left: 50%;
+            transform: translate(-50%, -50%);
+            color: white; font-size: 30px; z-index: 20; text-align: center;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="loading">
+        正在啟動駕駛艙系統...<br>
+        <span style="font-size: 18px; color: #aaa;">請允許攝影機權限並點擊畫面開始</span>
+    </div>
+    
+    <div id="ui-layer">
+        <div id="score">SCORE: 000</div>
+        <div id="question">SYSTEM READY</div>
+    </div>
+    
+    <div id="feedback"></div>
+
+    <canvas id="gameCanvas"></canvas>
+
+    <div id="cam-container">
+        <div class="cam-label">PILOT CAM</div>
+        <video id="videoElement"></video>
+    </div>
+
+<script>
+    const videoElement = document.getElementById('videoElement');
+    const canvasElement = document.getElementById('gameCanvas');
+    const ctx = canvasElement.getContext('2d');
+    const scoreEl = document.getElementById('score');
+    const questionEl = document.getElementById('question');
+    const loadingEl = document.getElementById('loading');
+    const feedbackEl = document.getElementById('feedback'); // 新增獲取鼓勵元素
+
+    // --- 音效相關變數 ---
+    let audioContext;
+    let correctSoundReady = false;
+    let wrongSoundReady = false;
+
+    // --- 遊戲狀態變數 ---
+    let width, height;
+    let playerX = 0, playerY = 0;
+    let score = 0;
+    let gameRunning = false;
+    let currentQuestion = {};
+    let meteors = [];
+    const playerSize = 40;
+    let speedMultiplier = 1;
+    let correctStreak = 0; // 新增：連續答對次數
+
+    // --- 鼓勵語句列表 ---
+    const encouragementPhrases = [
+        "太棒了！", "Excellent!", "神乎其技！", "完美擊中！", 
+        "你真是天才！", "王牌飛行員！", "計算神速！", "目標解除！"
+    ];
+
+    // --- 音效生成函數 (使用 Web Audio API) ---
+    function initAudio() {
+        if (!audioContext) {
+            audioContext = new (window.AudioContext || window.webkitAudioContext)();
+        }
+    }
+
+    function createCorrectSound() {
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+        oscillator.type = 'sine';
+        oscillator.frequency.setValueAtTime(880, audioContext.currentTime);
+        gainNode.gain.setValueAtTime(0.5, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.15);
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+        oscillator.start(audioContext.currentTime);
+        oscillator.stop(audioContext.currentTime + 0.15);
+    }
+
+    function createWrongSound() {
+        const oscillator = audioContext.createOscillator();
+        const gainNode = audioContext.createGain();
+        oscillator.type = 'sawtooth';
+        oscillator.frequency.setValueAtTime(100, audioContext.currentTime);
+        gainNode.gain.setValueAtTime(0.6, audioContext.currentTime);
+        gainNode.gain.exponentialRampToValueAtTime(0.001, audioContext.currentTime + 0.3);
+        oscillator.connect(gainNode);
+        gainNode.connect(audioContext.destination);
+        oscillator.start(audioContext.currentTime);
+        oscillator.stop(audioContext.currentTime + 0.3);
+    }
+
+    function playSound(type) {
+        if (!audioContext) return;
+        if (type === 'correct') {
+            createCorrectSound();
+        } else if (type === 'wrong') {
+            createWrongSound();
+        }
+    }
+
+    // --- 鼓勵函數 ---
+    function showFeedback(text, isCorrect) {
+        // 清除任何舊的動畫
+        feedbackEl.classList.remove('show-feedback'); 
+        
+        // 設置新文字和顏色
+        feedbackEl.innerText = text;
+        feedbackEl.style.color = isCorrect ? '#fff000' : '#ff5555';
+        feedbackEl.style.textShadow = isCorrect ? '0 0 10px #ffcc00, 0 0 20px #ff9900' : '0 0 10px #ff0000';
+        
+        // 強制重繪以重啟動畫
+        void feedbackEl.offsetWidth; 
+        
+        // 啟動動畫
+        feedbackEl.classList.add('show-feedback');
+        
+        // 1 秒後淡出
+        setTimeout(() => {
+            feedbackEl.classList.remove('show-feedback');
+        }, 1000);
+    }
+
+    // --- 數學邏輯 (保持不變) ---
+    function generateQuestion() {
+        const operators = ['+', '-', 'x'];
+        const operator = operators[Math.floor(Math.random() * operators.length)];
+        let a, b, ans;
+
+        if (operator === 'x') {
+            a = Math.floor(Math.random() * 9) + 1;
+            b = Math.floor(Math.random() * 9) + 1;
+            ans = a * b;
+        } else if (operator === '-') {
+            a = Math.floor(Math.random() * 20) + 10;
+            b = Math.floor(Math.random() * a);
+            ans = a - b;
+        } else {
+            a = Math.floor(Math.random() * 50);
+            b = Math.floor(Math.random() * 50);
+            ans = a + b;
+        }
+
+        currentQuestion = { text: `${a} ${operator} ${b} = ?`, answer: ans };
+        questionEl.innerText = currentQuestion.text;
+        spawnMeteors(ans);
+    }
+
+    function spawnMeteors(correctAnswer) {
+        meteors = [];
+        const correctIndex = Math.floor(Math.random() * 3);
+        
+        for (let i = 0; i < 3; i++) {
+            let val;
+            if (i === correctIndex) {
+                val = correctAnswer;
+            } else {
+                do {
+                    val = correctAnswer + Math.floor(Math.random() * 20) - 10;
+                } while (val === correctAnswer || val < 0);
+            }
+
+            meteors.push({
+                x: (width / 4) * (i + 1),
+                y: -100, 
+                value: val,
+                isCorrect: i === correctIndex,
+                radius: 40,
+                angle: Math.random() * Math.PI
+            });
+        }
+    }
+
+    function resize() {
+        width = canvasElement.width = window.innerWidth;
+        height = canvasElement.height = window.innerHeight;
+    }
+    window.addEventListener('resize', resize);
+    resize();
+
+    function updateGame() {
+        ctx.fillStyle = 'rgba(0, 0, 0, 0.85)';
+        ctx.fillRect(0, 0, width, height);
+        
+        ctx.strokeStyle = '#003300';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for(let i=0; i<width; i+=100) { ctx.moveTo(i,0); ctx.lineTo(i,height); }
+        for(let i=0; i<height; i+=100) { ctx.moveTo(0,i); ctx.lineTo(width,i); }
+        ctx.stroke();
+
+        if (gameRunning) {
+            ctx.save();
+            ctx.translate(playerX, playerY);
+            ctx.shadowBlur = 20; ctx.shadowColor = '#00ccff';
+            ctx.beginPath();
+            ctx.moveTo(0, -playerSize);
+            ctx.lineTo(-playerSize / 1.5, playerSize);
+            ctx.lineTo(0, playerSize * 0.7);
+            ctx.lineTo(playerSize / 1.5, playerSize);
+            ctx.closePath();
+            ctx.fillStyle = '#00ccff';
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(-10, playerSize * 0.8);
+            ctx.lineTo(0, playerSize * 1.5 + Math.random() * 20);
+            ctx.lineTo(10, playerSize * 0.8);
+            ctx.fillStyle = '#ff9900';
+            ctx.fill();
+            ctx.restore();
+        }
+
+        meteors.forEach((m, index) => {
+            m.y += (1.5 * speedMultiplier);
+            m.angle += 0.02;
+
+            ctx.save();
+            ctx.translate(m.x, m.y);
+            ctx.rotate(m.angle);
+
+            ctx.beginPath();
+            const sides = 7; 
+            for (let i = 0; i < sides; i++) {
+                ctx.lineTo(m.radius * Math.cos(i * 2 * Math.PI / sides), m.radius * Math.sin(i * 2 * Math.PI / sides));
+            }
+            ctx.closePath();
+            ctx.fillStyle = '#555'; 
+            ctx.fill();
+            
+            ctx.strokeStyle = '#888'; 
+            ctx.lineWidth = 3;
+            ctx.stroke();
+            ctx.restore();
+
+            ctx.fillStyle = '#fff';
+            ctx.font = 'bold 30px Arial';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(m.value, m.x, m.y);
+
+            const dist = Math.hypot(playerX - m.x, playerY - m.y);
+            if (dist < m.radius + playerSize / 2) {
+                handleCollision(index);
+            }
+        });
+
+        meteors = meteors.filter(m => m.y < height + 60);
+        if (meteors.length === 0 && gameRunning) generateQuestion();
+        requestAnimationFrame(updateGame);
+    }
+
+    function handleCollision(index) {
+        const hitMeteor = meteors[index];
+        
+        if (hitMeteor.isCorrect) {
+            score += 100;
+            speedMultiplier += 0.05; 
+            scoreEl.innerText = `SCORE: ${score}`;
+            scoreEl.style.color = '#00ffcc';
+            playSound('correct');
+            
+            // --- [鼓勵功能] 答對時 ---
+            correctStreak++; // 連續答對次數增加
+            
+            let feedbackText;
+            if (correctStreak >= 5) {
+                feedbackText = "🔥 戰神模式！ (" + correctStreak + "連擊)";
+            } else if (correctStreak >= 3) {
+                feedbackText = "⚡ 超級連擊！";
+            } else {
+                // 隨機鼓勵
+                const randomIndex = Math.floor(Math.random() * encouragementPhrases.length);
+                feedbackText = encouragementPhrases[randomIndex];
+            }
+            showFeedback(feedbackText, true);
+            // --------------------------
+
+        } else {
+            score -= 50;
+            if(score < 0) score = 0;
+            scoreEl.innerText = `SCORE: ${score}`;
+            scoreEl.style.color = 'red';
+            playSound('wrong');
+            
+            // --- [鼓勵功能] 答錯時 ---
+            correctStreak = 0; // 連續答對歸零
+            showFeedback("❌ 答錯了！", false);
+            // --------------------------
+        }
+        generateQuestion();
+    }
+
+    // --- MediaPipe 邏輯 ---
+    function onResults(results) {
+        if (!results.multiHandLandmarks) return;
+        loadingEl.style.display = 'none';
+        
+        if (!gameRunning) {
+            initAudio(); 
+            gameRunning = true;
+            generateQuestion();
+            updateGame();
+        }
+        for (const landmarks of results.multiHandLandmarks) {
+            const indexFingerTip = landmarks[8];
+            playerX = (1 - indexFingerTip.x) * width;
+            playerY = indexFingerTip.y * height;
+            break; 
+        }
+    }
+
+    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
+    hands.setOptions({ maxNumHands: 1, modelComplexity: 1, minDetectionConfidence: 0.5, minTrackingConfidence: 0.5 });
+    hands.onResults(onResults);
+
+    const camera = new Camera(videoElement, {
+        onFrame: async () => { await hands.send({image: videoElement}); },
+        width: 1280, height: 720
+    });
+    camera.start();
+
+    document.addEventListener('click', initAudio, { once: true });
+</script>
+</body>
+</html>
